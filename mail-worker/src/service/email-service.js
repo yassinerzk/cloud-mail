@@ -500,9 +500,10 @@ const emailService = {
 		const domain = emailUtils.getDomain(accountRow.email);
 		const resendToken = resendTokens[domain];
 		const useCloudflareEmail = !!c.env.email;
+		const brevoKey = c.env.brevo_key;
 
 		//如果接收方存在站外邮箱，又没有发信服务
-		if (!useCloudflareEmail && !resendToken && !allInternal) {
+		if (!useCloudflareEmail && !resendToken && !brevoKey && !allInternal) {
 			throw new BizError(t('noSendProvider'));
 		}
 
@@ -556,7 +557,7 @@ const emailService = {
 
 		// sendParams 用于渠道请求，saveParams 保留保存记录所需的账号、权限和附件数据。
 		const context = {
-			separate, allInternal, useCloudflareEmail, resendToken, sendParams,
+			separate, allInternal, useCloudflareEmail, resendToken, brevoKey, sendParams,
 			saveParams: {
 				accountId, userId, name, subject, text, html,
 				sendEmail: accountRow.email,
@@ -573,6 +574,8 @@ const emailService = {
 			deliveries = this.sendInternal(c, context);
 		} else if (useCloudflareEmail) {
 			deliveries = this.sendCloudflare(c, context);
+		} else if (!resendToken && brevoKey) {
+			deliveries = this.sendBrevo(c, context);
 		} else {
 			deliveries = this.sendResend(c, context);
 		}
@@ -678,6 +681,59 @@ const emailService = {
 			}));
 		}
 		yield { emails };
+	},
+
+	// Brevo transactional API (free plan: 300 emails/day). Key comes from the brevo_key Worker secret.
+	async *sendBrevo(c, { separate, brevoKey, sendParams, saveParams }) {
+		const recipientGroups = separate
+			? sendParams.receiveEmail.map(address => [address])
+			: [sendParams.receiveEmail];
+		for (const receiveEmail of recipientGroups) {
+			let result;
+			try {
+				result = await this.sendByBrevo(brevoKey, { ...sendParams, receiveEmail });
+			} catch (error) {
+				yield { error: { message: error.message } };
+				return;
+			}
+			const emailResult = await this.saveSentEmail(c, {
+				...saveParams, receiveEmail, providerId: result.messageId
+			});
+			yield { emails: [emailResult] };
+		}
+	},
+
+	async sendByBrevo(brevoKey, params) {
+		const body = {
+			sender: { name: params.name, email: params.accountEmail },
+			to: params.receiveEmail.map(email => ({ email })),
+			subject: params.subject,
+			htmlContent: params.html || undefined,
+			textContent: params.text || undefined
+		};
+		if (!body.htmlContent && !body.textContent) body.textContent = ' ';
+		if (params.ccEmail.length > 0) body.cc = params.ccEmail.map(email => ({ email }));
+		if (params.bccEmail.length > 0) body.bcc = params.bccEmail.map(email => ({ email }));
+		if (params.sendType === 'reply' && params.messageId) {
+			body.headers = { 'In-Reply-To': params.messageId, 'References': params.messageId };
+		}
+		const attachments = [];
+		for (const attachment of params.attachments || []) {
+			const content = await this.toAttachmentBase64(attachment);
+			if (content) attachments.push({ name: attachment.filename || 'attachment', content });
+		}
+		if (attachments.length > 0) body.attachment = attachments;
+
+		const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+			method: 'POST',
+			headers: { 'api-key': brevoKey, 'content-type': 'application/json', 'accept': 'application/json' },
+			body: JSON.stringify(body)
+		});
+		const data = await res.json().catch(() => ({}));
+		if (!res.ok) {
+			throw new BizError('Brevo: ' + (data.message || res.status));
+		}
+		return data;
 	},
 
 	// 三个渠道共用的发件记录保存：恢复正文图片 URL、保存附件并更新发送计数。
